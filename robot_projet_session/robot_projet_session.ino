@@ -1,6 +1,16 @@
+
 #include <MeAuriga.h>
 #include <ArduinoJson.h>
 #include <Adafruit_seesaw.h>
+
+const bool REGARDE_DROITE_PREMIER = true;
+
+const bool AVANCEMENT_DEVANT = true;
+
+const int LED_AVANT_PREMIERE = 1;
+
+const int ANGLE_GAUCHE = -90;
+const int ANGLE_DROITE = 90;
 
 #define BAUDS 115200
 
@@ -11,43 +21,54 @@
 
 #define LEDNUM 12
 #define LEDPIN 44
-#define RINGALLLEDS 0
 
 #define ENC_PULSE  9
 #define ENC_RATIO 39.267
 #define CIRC_WHEEL 20.42
 
-Adafruit_seesaw ss;
-MeGyro gyro(0, 0x69);
-MeRGBLed led(PORT0, LEDNUM);
-MeEncoderOnBoard encoder_1(SLOT1);
-MeEncoderOnBoard encoder_2(SLOT2);
-MeUltrasonicSensor ultrasonicSensor(PORT_10);
+const float DIST_BOITE_VUE = 50;   
+const float DIST_COLIS = 20;   
+const float DIST_COTE_BLOQUE = 30; 
+const float DIST_ARRIVEE_MANUELLE = 10;   
+const float DIST_STATIONNEMENT = 8;   
 
-typedef enum Mode {
+const float AVANCE_AXE_CM = 8;
+const float AVANCE_STATIONNEMENT = 12;
+
+const int JONCTION_MIN_CAPTEURS = 4;
+
+const unsigned long DELAI_LIGNE_PERDUE = 300; 
+const unsigned long DELAI_STABILISATION = 400;   
+const unsigned long DELAI_MAX_DEPLACEMENT = 3000;  
+const unsigned long DELAI_MAX_PIVOT = 5000; 
+const unsigned long DELAI_MAX_CALIBRATION = 20000; 
+const unsigned long DUREE_LED_CHECKPOINT_A = 3000; 
+const unsigned long DUREE_ARC_EN_CIEL_FIN = 5000;
+
+enum Mode {
   AUTO,
-  MAN,
-}; 
+  MAN
+};
 Mode currentMode = AUTO;
 
-typedef enum Checkpoint {
+enum Checkpoint {
   UNDEFINED,
   A, B, C,
   D, E, F
 };
 Checkpoint currentCheckpoint = UNDEFINED;
 
-typedef enum Action {
+enum Action {
   AVANCER,
   TOURNER_GAUCHE,
   RECULER,
   TOURNER_DROITE,
   ARRET,
   KLAXONNER
-}; 
+};
 Action currentAction = ARRET;
 
-typedef enum State {
+enum State {
   ATTENTE,
   CALIBRATION,
   DEMARRAGE,
@@ -61,13 +82,12 @@ typedef enum State {
   STATIONNEMENT,
   MANUEL,
   TERMINE
-}; 
+};
 State currentState = ATTENTE;
 
-typedef enum Search {
+enum Search {
   ATTEINDRE_LIGNE,
-  PREPARER_ROTATION,
-  RETROUVER_LIGNE
+  PREPARER_ROTATION
 };
 Search currentSearchState = ATTEINDRE_LIGNE;
 
@@ -75,11 +95,18 @@ struct Capteur
 {
   int valeurMin = 1023;
   int valeurMax = 0;
-  int valeurLue;
-  int valeurNormalisee;
+  int valeurLue = 0;
+  int valeurNormalisee = 0;
   int seuil = 500;
   bool sur_ligne = false;
 };
+
+Adafruit_seesaw ss;
+MeGyro gyro(0, 0x69);
+MeRGBLed led(PORT0, LEDNUM);
+MeEncoderOnBoard encoder_1(SLOT1);
+MeEncoderOnBoard encoder_2(SLOT2);
+MeUltrasonicSensor ultrasonicSensor(PORT_10);
 
 Capteur capteurs[NB_IR];
 
@@ -88,11 +115,9 @@ unsigned long startTime = 0;
 unsigned long elapsedTime = 0;
 
 String command = "";
-
 bool cmdReceived = false;
 
 bool is_calibrated = false;
-
 bool debugMode = true;
 
 bool actionStarted = false;
@@ -102,745 +127,36 @@ bool automaticModeFlag = false;
 bool chronoStarted = false;
 bool chronoStopped = false;
 
-bool  parcelCollected = false;
+bool parcelCollected = false;
+bool parcelDropped = false;
+int  tCount = 0;                 
+bool manualMoved = false;        
+
+bool overlayActive = false;   
+unsigned long overlayUntil = 0;
 
 int semiCircleAngle = 180;
 int circleAngle = 360;
-int turnAngle = -90;
+int turnAngle = ANGLE_GAUCHE;
+State nextStateAfterTurn = SUIVI_LIGNE;
 
 int speed = 100;
-int pivotingSpeed = 80;
+int pivotingSpeed = 55;
 int attentiveSpeed = 50;
-float distance;
+int approachSpeed = 60;
+float distance = 400;
 
-void setup() {
-  // put your setup code here, to run once:
-  attachInterrupt(encoder_1.getIntNum(), isr_process_encoder_1, RISING);
-  attachInterrupt(encoder_2.getIntNum(), isr_process_encoder_2, RISING);
+uint8_t stateGeneration = 0;
+bool stateEntryForced = false;
 
-  configureEncoders();
+float integral = 0;
+float lastError = 0;
 
-  ss.begin();
-  gyro.begin();
-  led.setpin(LEDPIN);
-  pinMode(BUZZER_PIN, OUTPUT);
-
-  Serial.begin(BAUDS);
-}
-
-void goStraight(int speed = 100, bool firstRun = false);
-bool spin(int speed, int targetAngle, bool firstRun = false);
-
-void loop() {
-  // put your main code here, to run repeatedly:
-  encodersTask();
-  gyroTask();
-  currentTime = millis();
-  updateChrono();
-  distance = readDistance(currentTime);
-  consumeOrder();
-  ModeManagement(currentTime);
-  telemetryTask(currentTime);
-  
-}
-
-void serialEvent()
+void stopEngine()
 {
-  if (Serial.available())
-  {
-    char inChar = (char)Serial.read();
-    command += inChar;
-
-    if (inChar == '\n') {cmdReceived = true;}
-  }
+  encoder_1.setTarPWM(0);
+  encoder_2.setTarPWM(0);
 }
-
-void consumeOrder()
-{
-  if (cmdReceived)
-  {
-    command.trim();
-    parseData(command);
-
-    command = "";
-    cmdReceived = false;
-  }
-}
-
-void parseData(String& receivedData)
-{
-  bool isFromBLE = false;
-
-  if (receivedData.length() >= 2)
-  {
-    if ((uint8_t)receivedData[0] == 0xFF && (uint8_t)receivedData[1] == 0x55)
-    {
-      receivedData.remove(0, 2);
-      isFromBLE = true;
-    }
-    else if (receivedData.startsWith("!!"))
-    {
-      receivedData.remove(0, 2);
-    }
-    
-  }
-
-  if (debugMode)
-  {
-    Serial.print(F("Reçu du "));
-    Serial.print(isFromBLE ? F("BLE") : F("Moniteur Série"));
-    Serial.print(" : ");
-    Serial.println(receivedData);
-  }
-
-  int index = receivedData.indexOf(',');
-  int nbCommas = countCommas(receivedData);
-
-  if (index == -1)
-  {
-    manageSimpleOrder(receivedData);
-  }
-  else if (receivedData.startsWith("p,") && nbCommas == 1)
-  {
-    // Puissance
-    // p,X commence par p, Puissance
-    int value = receivedData.substring(index + 1).toInt();
-
-    if (value >= 50 && value <= 255)
-    {
-      speed = value;
-    }
-    else
-    {Serial.println("Vitesse de croisière entre 50 et 255");}
-  }
-  else if (receivedData.startsWith("l,"))
-  {
-    // Lumière
-    
-    if (nbCommas == 3)
-    {
-      //RGB Global
-      // l,255,0,0     l, + 3virgules
-      String data = receivedData.substring(index + 1);
-
-      int firstComma = data.indexOf(',');
-      int secondComma = data.indexOf(',', firstComma + 1);
-
-      uint8_t r = data.substring(0, firstComma).toInt();
-      uint8_t g = data.substring(firstComma + 1, secondComma).toInt();
-      uint8_t b = data.substring(secondComma + 1).toInt();
-
-      offRingLEDs();
-      setRingColor(r, g, b);
-
-    }
-    else if (nbCommas == 4)
-    {
-      //RGB individuel
-      // l,i,255,0,0   l, + 4virgules RGB plus precis
-      // i de 1 à LEDNUM
-
-      String data = receivedData.substring(index + 1);
-
-      int firstComma = data.indexOf(',');
-      int secondComma = data.indexOf(',', firstComma + 1);
-      int thirdComma = data.indexOf(',', secondComma + 1);
-
-      uint8_t i = data.substring(0, firstComma).toInt();
-      uint8_t r = data.substring(firstComma + 1, secondComma).toInt();
-      uint8_t g = data.substring(secondComma + 1, thirdComma).toInt();
-      uint8_t b = data.substring(thirdComma + 1).toInt();
-
-      offRingLEDs();
-      led.setColorAt(i, r, g, b);
-      led.show();
-    }
-  }
-}
-
-int countCommas(String& data)
-{
-  int count = 0;
-
-  for (int i = 0; i < data.length(); i++)
-  {
-    if (data[i] == ',')
-    {
-      count++;
-    }
-  }
-  return count;
-}
-
-void manageSimpleOrder(const String& cmd)
-{
-  if (cmd == "STOP")
-  {
-    stopChrono();
-
-    Serial.println("J'ai exécuté STOP");
-
-    stopEngine();
-    analogWrite(BUZZER_PIN, 0);
-
-    currentMode = AUTO;
-    currentState = ATTENTE;
-    currentAction = ARRET;
-
-    manualModeFlag = false;
-    automaticModeFlag = true;
-  }
-  else if (cmd == "C")
-  {
-    Serial.println("J'ai exécuté C");
-
-    stopEngine();
-
-    manualModeFlag = false;
-    automaticModeFlag = true;
-
-    currentAction = ARRET;
-    currentMode = AUTO;
-    currentState = CALIBRATION;
-  }
-  else if (cmd == "GO")
-  {
-    Serial.println("J'ai exécuté GO");
-
-    stopEngine();
-    analogWrite(BUZZER_PIN, 0);
-
-    manualModeFlag = false;
-    automaticModeFlag = true;
-
-    currentAction = ARRET;
-    currentMode = AUTO;
-    currentState = DEMARRAGE;
-  }
-  else if (cmd == "MAN")
-  {
-    Serial.println("J'ai exécuté MAN");
-
-    stopEngine();
-    analogWrite(BUZZER_PIN, 0);
-
-    manualModeFlag = true;
-    automaticModeFlag = false;
-
-    currentMode = MAN;
-    currentAction = ARRET;
-  }
-  else if (cmd == "W")
-  {
-    Serial.println("J'ai exécuté W");
-
-    if (manualModeFlag) {
-      actionStarted = true;
-      currentAction = AVANCER;
-    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
-  }
-  else if (cmd == "A")
-  {
-    Serial.println("J'ai exécuté A");
-
-    if (manualModeFlag) {
-      currentAction = TOURNER_GAUCHE;
-    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
-  }
-  else if (cmd == "S")
-  {
-    Serial.println("J'ai exécuté S");
-
-    if (manualModeFlag) {
-      actionStarted = true;
-      currentAction = RECULER;
-    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
-  }
-  else if (cmd == "D")
-  {
-    Serial.println("J'ai exécuté D");
-
-    if (manualModeFlag) {
-      currentAction = TOURNER_DROITE;
-    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
-  }
-  else if (cmd == "T")
-  {
-    Serial.println("J'ai exécuté T");
-
-    if (manualModeFlag) {
-      // stopEngine()
-      currentAction = ARRET;
-    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
-  }
-  else if (cmd == "E")
-  {
-    Serial.println("J'ai exécuté E");
-
-    if (manualModeFlag) {
-      currentAction = KLAXONNER;
-    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
-  }
-}
-
-
-
-#pragma region LED
-void ledLoopTask()
-{
-  static float j;
-  static float f;
-  static float k;
-
-  for (uint8_t t = 0; t < LEDNUM; t++ )
-  {
-    uint8_t red = 8 * (1 + sin(t / 2.0 + j / 4.0) );
-    uint8_t green = 8 * (1 + sin(t / 1.0 + f / 9.0 + 2.1) );
-    uint8_t blue = 8 * (1 + sin(t / 3.0 + k / 14.0 + 4.2) );
-    led.setColorAt( t, red, green, blue );
-  }
-  led.show();
-
-  j += random(1, 6) / 6.0;
-  f += random(1, 6) / 6.0;
-  k += random(1, 6) / 6.0;
-}
-
-void setRingColor(uint8_t red, uint8_t green, uint8_t blue)
-{
-  for (uint8_t t = 0; t < LEDNUM; t++)
-  {
-    led.setColorAt(t, red, green, blue);
-  }
-
-  led.show();
-}
-
-void offRingLEDs()
-{
-  for (uint8_t t = 0; t < LEDNUM; t++)
-  {
-    led.setColorAt(t, 0, 0, 0);
-  }
-  led.show();
-}
-
-void turnOnPackageLeds()
-{
-  led.setColorAt(2, 255, 0, 0);
-  led.setColorAt(9, 255, 0, 0);
-  led.show();
-}
-
-void turnOffPackageLeds()
-{
-  led.setColorAt(2, 0, 0, 0);
-  led.setColorAt(9, 0, 0, 0);
-  led.show();
-}
-#pragma endregion
-
-#pragma region GESTION
-void ModeManagement(unsigned long ct)
-{
-  switch (currentMode) {
-    case MAN:
-      handsOnActions(ct);
-    break;
-
-    case AUTO:
-      stateManager(ct);
-    break;
-
-  }
-}
-
-void handsOnActions(unsigned long ct)
-{
-  switch (currentAction) {
-    case AVANCER:
-      if (actionStarted) {
-        forward(speed, 1);
-        actionStarted = false;
-      }
-      else {
-        forward(speed, 0);
-      }
-    break;
-
-    case TOURNER_GAUCHE:
-      turnLeft(80);
-    break;
-
-    case RECULER:
-      if (actionStarted) {
-        backward(speed, 1);
-        actionStarted = false;
-      }
-      else {
-        backward(speed, 0);
-      }
-    break;
-
-    case TOURNER_DROITE:
-      turnRight(80);
-    break;
-
-    case KLAXONNER:
-      analogWrite(BUZZER_PIN, 127);
-    break;
-
-    case ARRET:
-      stopEngine();;
-      analogWrite(BUZZER_PIN, 0);
-
-    break;
-  }
-}
-
-void stateManager(unsigned long ct)
-{
-  switch (currentState)
-  {
-    case ATTENTE : waitingState(); break;
-    case CALIBRATION: calibrationState(); break;
-    case DEMARRAGE: startupState(ct); break;
-    case RECHERCHE_LIGNE: searchState(ct); break;
-    case SUIVI_LIGNE: lineFollowingState(); break;
-    case VIRAGE: turningState(); break;
-    case ATTENTIF: attentiveState(ct); break;
-    case DEMI_TOUR: UTurnState(); break;
-    case MANUEL: manuelDrivingState(); break;
-  }
-}
-#pragma endregion
-
-#pragma region GUIDAGE AUTOMATIQUE
-void waitingState()
-{
-  static bool firstTime = true;
-
-  if (firstTime)
-  {
-    Serial.println("Attente");
-    firstTime = false;
-  }
-  
-}
-
-void startupState(unsigned long ct)
-{
-  static bool firstTime = true;
-  static unsigned long startTime = 0;
-
-  if (firstTime)
-  {
-    Serial.println("DEMARRAGE");
-    startTime = ct;
-    firstTime = false;
-  }
-
-  unsigned long elapsedTime = ct - startTime;
-
-  // Les sessions d'animation de l'anneau de LED
-  if (elapsedTime < 3000)
-  {
-    ledLoopTask();
-  }
-  else if (elapsedTime < 4000)
-  {
-    setRingColor(255, 0, 0);
-    Serial.println("3");
-  }
-  else if (elapsedTime < 5000)
-  {
-    setRingColor(255, 255, 0);
-    Serial.println("2");
-  }
-  else
-  {
-    setRingColor(0, 255, 0);
-    Serial.println("1");
-  }
-
-  bool transition = elapsedTime >= 6000;
-
-  if (transition)
-  {
-    offRingLEDs();
-    firstTime = true;
-    currentState = RECHERCHE_LIGNE;
-  }
-}
-
-void turningState()
-{
-  static bool firstTime = true;
-  static bool firstSpinRun = true;
-
-  if(firstTime)
-  {
-    Serial.println("VIRAGE");
-    firstTime = false;
-    return;
-  }
-
-  bool transition = spin(pivotingSpeed, -90, firstSpinRun);
-
-  if (transition)
-  {
-    stopEngine();
-
-    firstTime = true;
-    firstSpinRun = true;
-
-    
-    currentState = SUIVI_LIGNE;
-  }
-  else
-  {
-    firstSpinRun = false;
-  }
-}
-
-void attentiveState(unsigned long t)
-{
-  static bool firstTime = true;
-  static unsigned long ledStartTime = 0;
-  static bool ledsActive = false;
-
-  if (firstTime)
-  {
-    Serial.println("ATTENTIF");
-
-    if (!parcelCollected)
-    {
-      currentCheckpoint = A;
-
-      turnOnPackageLeds();
-      ledStartTime = t;
-      ledsActive = true;
-    }
-
-    firstTime = false;
-    return;
-  }
-
-
-  lineFollowingTask(attentiveSpeed);
-
-  if (!parcelCollected)
-  {
-    if (ledsActive && t - ledStartTime >= 3000)
-    {
-      turnOffPackageLeds();
-      ledsActive = false;
-    }
-
-    if (distance <= 20)
-    {
-      stopEngine();
-
-      firstTime = true;
-      currentState = APPROCHE_COLIS;
-    }
-
-    return;
-  }
-
-  if (junctionDetected())
-  {
-    stopEngine();
-
-    firstTime = true;
-    currentState = VIRAGE;
-
-    turnAngle = 90;
-  }
-}
-
-void searchState(unsigned long t)
-{
-  switch (currentSearchState)
-  {
-    case ATTEINDRE_LIGNE:
-      atteindreLigneState(t);
-      break;
-
-    case PREPARER_ROTATION:
-      preparerRotationState(t);
-      break;
-
-    case RETROUVER_LIGNE:
-      retrouverLigneState();
-      break;
-  }
-}
-
-#pragma region SOUS ETATS SEARCH LIGNE
-
-void atteindreLigneState(unsigned long t)
-{
-  static bool firstTime = true;
-
-  if (firstTime)
-  {
-    Serial.println("atteindreLigneState");
-    startChrono();
-    goStraight(speed, true);
-    firstTime = false;
-    return;
-  }
-
-  lectureCapteurs();
-  normaliserValeurs();
-  mettreAJourSurLigne();
-
-  goStraight(speed);
-
-  bool transition = lineFound();
-
-  if (transition)
-  {
-    firstTime = true;
-    stopEngine();
-    currentSearchState = PREPARER_ROTATION;
-  }
-}
-
-void preparerRotationState(unsigned long t)
-{
-  static bool firstTime = true;
-
-  if (firstTime)
-  {
-    Serial.println("preparerRotationState");
-    goTo(8);
-    firstTime = false;
-    return;
-  }
-
-  bool transition = encoder_1.isTarPosReached() && encoder_2.isTarPosReached();
-
-  if (transition)
-  {
-    firstTime = true;
-    currentSearchState = RETROUVER_LIGNE;
-    currentState = VIRAGE;
-  }
-}
-
-void retrouverLigneState()
-{
-  static bool firstTime = true;
-
-  if (firstTime)
-  {
-    Serial.println("RETROUVER LIGNE");
-    firstTime = false;
-    goStraight(speed,true);
-    return;
-  }
-
-  lectureCapteurs();
-  normaliserValeurs();
-  mettreAJourSurLigne();
-
-  bool transition = lineFound();
-  if (transition)
-  {
-    stopEngine();
-    firstTime = true;
-
-    currentSearchState = ATTEINDRE_LIGNE;
-    currentState = SUIVI_LIGNE;
-  }
-  else
-  {
-    goStraight(speed);
-  }
-}
-
-#pragma endregion
-
-void manuelDrivingState()
-{}
-
-void calibrationState()
-{
-  static bool firstTime = true;
-
-  if (firstTime)
-  {
-    Serial.println("Calibration");
-    firstTime = false;
-  }
-
-  calibrationAutomatic();
-
-  bool transition = is_calibrated;
-
-  if (transition)
-  {
-    Serial.println("FIN CALIBRATION !");
-    firstTime = true;
-    currentState = ATTENTE;
-  }
-
-}
-
-void lineFollowingState()
-{
-  static bool firstObject = true;
-  static bool firstTime = true;
-  
-  if (firstTime)
-  {
-    Serial.println("SUIVRE_LIGNE");
-    firstTime = false;
-  }
-
-  lineFollowingTask(speed);
-
-  if (distance <= 50)
-  {
-    firstTime = true;
-    currentState = ATTENTIF;
-    return;
-  }
-  
-  
-
-}
-
-void UTurnState()
-{
-  static bool firstTime = true;
-  static bool firstRun = true;
-
-  if (firstTime)
-  {
-    Serial.println("DEMI TOUR");
-    firstTime = false;
-  }
-
-  if (spin(pivotingSpeed, semiCircleAngle, firstRun))
-  {
-    stopEngine();
-
-    firstRun = true;
-    firstTime = true;
-
-    currentState = SUIVI_LIGNE;
-  }
-  else
-  {
-    firstRun = false;
-  }
-}
-#pragma endregion
-
-#pragma region DEPLACEMENT_MANUELS
 
 void forward(int speed, bool firstRun) {
   static double zAngleGoal = 0.0;
@@ -907,14 +223,6 @@ void turnRight(int speed) {
   encoder_2.setTarPWM(speed);
 }
 
-void stopEngine()
-{
-  encoder_1.setTarPWM(0);
-  encoder_2.setTarPWM(0);
-}
-#pragma endregion
-
-#pragma region CONFIG ENCODER-S-
 void isr_process_encoder_1(void)
 {
   if (digitalRead(encoder_1.getPortB()) == 0)
@@ -965,10 +273,22 @@ void encodersTask(void)
   encoder_1.loop();
   encoder_2.loop();
 }
-#pragma endregion
 
-#pragma region CALIBRATION
-void goStraight(int speed = 100, bool firstRun = false)
+void advanceBy(float d)
+{
+  long degree = (long)((d * 360.0) / CIRC_WHEEL);
+
+  encoder_1.move(-degree);
+  encoder_2.move(degree);
+}
+
+bool advanceDone()
+{
+  return encoder_1.isTarPosReached() && encoder_2.isTarPosReached();
+}
+
+
+void goStraight(int speed, bool firstRun)
 {
   static double zAngleGoal = 0.0;
 
@@ -984,8 +304,9 @@ void goStraight(int speed = 100, bool firstRun = false)
 
   if (firstRun)
   {
-    firstRun = false;
     zAngleGoal = gyro.getAngleZ();
+    sumError = 0.0;
+    previousError = 0.0;
 
     encoder_1.setMotorPwm(-speed);
     encoder_2.setMotorPwm(speed);
@@ -1003,7 +324,7 @@ void goStraight(int speed = 100, bool firstRun = false)
   encoder_2.setMotorPwm(speed - correction);
 }
 
-bool spin(int speed, int targetAngle, bool firstRun = false)
+bool spin(int motorSpeed, int targetAngle, bool firstRun)
 {
   static double previousAngle = 0.0;
   static double totalAngle = 0.0;
@@ -1012,41 +333,45 @@ bool spin(int speed, int targetAngle, bool firstRun = false)
   {
     totalAngle = 0.0;
     previousAngle = gyro.getAngleZ();
-
+    stopEngine();
     return false;
   }
 
   double currentAngle = gyro.getAngleZ();
-
   double difference = currentAngle - previousAngle;
 
-  
-  if (difference > 180)
-  {
-    difference -= 360;
-  }
-  else if (difference < -180)
-  {
-    difference += 360;
-  }
+  if (difference > 180) difference -= 360;
+  else if (difference < -180) difference += 360;
 
   totalAngle += difference;
   previousAngle = currentAngle;
 
-  if (targetAngle > 0)
-  {
-    encoder_1.setMotorPwm(speed);
-    encoder_2.setMotorPwm(speed);
+  double remaining = (double)targetAngle - totalAngle;
+  bool reached = (targetAngle >= 0) ? (remaining <= 0) : (remaining >= 0);
 
-    return totalAngle >= targetAngle - TOLERANCE;
-  }
-  else
+  if (reached)
   {
-    encoder_1.setMotorPwm(-speed);
-    encoder_2.setMotorPwm(-speed);
-
-    return totalAngle <= targetAngle + TOLERANCE;
+    stopEngine();
+    return true;
   }
+
+  double absRemaining = fabs(remaining);
+  int currentSpeed = motorSpeed;
+
+  if (absRemaining <= 20) currentSpeed = min(currentSpeed, 45);
+  if (absRemaining <= 10) currentSpeed = min(currentSpeed, 32);
+  if (absRemaining <= 5)  currentSpeed = min(currentSpeed, 24);
+
+  int direction = (targetAngle > 0) ? 1 : -1;
+  encoder_1.setMotorPwm(direction * currentSpeed);
+  encoder_2.setMotorPwm(direction * currentSpeed);
+
+  return false;
+}
+
+void gyroTask()
+{
+  gyro.update();
 }
 
 void lectureCapteurs()
@@ -1057,6 +382,32 @@ void lectureCapteurs()
   }
 }
 
+int capteurLectureNormalisee(int index)
+{
+  int valeurLue = capteurs[index].valeurLue;
+  int valeurMin = capteurs[index].valeurMin;
+  int valeurMax = capteurs[index].valeurMax;
+
+  if (!is_calibrated)
+  {
+    return constrain((long)valeurLue * 1000 / 1023, 0, 1000);
+  }
+
+  if (valeurMax <= valeurMin) return 0;
+
+  long n = ((long)(valeurLue - valeurMin) * 1000) / (valeurMax - valeurMin);
+
+  return constrain(n, 0, 1000);
+}
+
+void normaliserValeurs()
+{
+  for (int i = 0; i < NB_IR; i++)
+  {
+    capteurs[i].valeurNormalisee = capteurLectureNormalisee(i);
+  }
+}
+
 void mettreAJourSurLigne()
 {
   for (int i = 0; i < NB_IR; i++)
@@ -1064,6 +415,13 @@ void mettreAJourSurLigne()
     capteurs[i].sur_ligne =
       capteurs[i].valeurNormalisee < capteurs[i].seuil;
   }
+}
+
+void sensorsTask()
+{
+  lectureCapteurs();
+  normaliserValeurs();
+  mettreAJourSurLigne();
 }
 
 bool lineFound()
@@ -1081,18 +439,36 @@ bool lineFound()
 
 bool lostLine()
 {
+  return !lineFound();
+}
+
+bool junctionDetected()
+{
+  int count = 0;
+
   for (int i = 0; i < NB_IR; i++)
   {
     if (capteurs[i].sur_ligne)
     {
-      return false;
+      count++;
     }
   }
 
-  return true;
+  return count >= JONCTION_MIN_CAPTEURS;
 }
 
-void calibration()
+void resetCalibration()
+{
+  is_calibrated = false;
+
+  for (int i = 0; i < NB_IR; i++)
+  {
+    capteurs[i].valeurMin = 1023;
+    capteurs[i].valeurMax = 0;
+  }
+}
+
+void updateCalibrationRange()
 {
   for (int i = 0; i < NB_IR; i++)
   {
@@ -1103,55 +479,6 @@ void calibration()
 
     if (val > capteurs[i].valeurMax)
       capteurs[i].valeurMax = val;
-
-  }
-}
-
-void calibrationAutomatic()
-{
-  static bool firstRun = true;
-
-  if (is_calibrated)
-  {
-    Serial.println("Déja calibré");
-    return;
-  }
-
-  lectureCapteurs();
-  calibration();
-
-  if (spin(pivotingSpeed, circleAngle, firstRun))
-  {
-    stopEngine();
-
-    is_calibrated = true;
-    firstRun = true;
-
-    Serial.println("Calibration terminée");
-  }
-  else
-  {
-    firstRun = false;
-  }
-
-}
-
-double capteurLectureNormalisee(int index)
-{
-  int valeurLue = capteurs[index].valeurLue;
-  int valeurMin = capteurs[index].valeurMin;
-  int valeurMax = capteurs[index].valeurMax;
-
-  if (valeurMax == valeurMin) return 0.0;
-
-  return ((valeurLue - valeurMin) * 1000.0) / (valeurMax - valeurMin);
-}
-
-void normaliserValeurs()
-{
-  for (int i = 0; i < NB_IR; i++)
-  {
-    capteurs[i].valeurNormalisee = capteurLectureNormalisee(i);
   }
 }
 
@@ -1173,25 +500,25 @@ double calculerPositionLigne()
   return position;
 }
 
-float computePID(float position, float consigne = 0.0f)
+void resetLinePID()
 {
-  static float kp = 0.08;
-  static float ki = 0.0;
-  static float kd = 0.02;
+  integral = 0;
+  lastError = 0;
+}
 
-  static float integral = 0;
-  static float derivative = 0;
-  static float lastError = 0;
+float computePID(float position, float consigne)
+{
+  const float kp = 0.08;
+  const float ki = 0.0;
+  const float kd = 0.02;
 
   float error = position - consigne;
 
   integral += error;
-  derivative = error - lastError;
+  float derivative = error - lastError;
   lastError = error;
 
-  float output = kp * error + ki * integral + kd * derivative;
-
-  return output;
+  return kp * error + ki * integral + kd * derivative;
 }
 
 void suivreLigne(float correction, int baseSpeed) {
@@ -1201,97 +528,31 @@ void suivreLigne(float correction, int baseSpeed) {
 
 void lineFollowingTask(int baseSpeed)
 {
-  lectureCapteurs();
-  normaliserValeurs();
-  mettreAJourSurLigne();
-
   double position = calculerPositionLigne();
-  double correction = computePID(position);
+  float correction = computePID(position, 0.0f);
 
   suivreLigne(correction, baseSpeed);
-}
-
-#pragma endregion
-
-
-void gyroTask()
-{
-  gyro.update();
-}
-
-void telemetryTask(unsigned long ct)
-{
-  static unsigned long lastTime = 0;
-  const int rate = 1000;
-
-  if (ct - lastTime < rate) return;
-  lastTime = ct;
-
-  unsigned long ts = ct;
-  unsigned long chrono = elapsedTime;
-  float gz = gyro.getAngleZ();
-  int etat = currentState;
-  int pwmL = encoder_1.getCurPwm();
-  int pwmR = encoder_2.getCurPwm();
-  int capt[NB_IR] = 
-    {
-      capteurs[0].valeurNormalisee, 
-      capteurs[1].valeurNormalisee, 
-      capteurs[2].valeurNormalisee, 
-      capteurs[3].valeurNormalisee,
-      capteurs[4].valeurNormalisee
-    }
-  ;
-  int cp = 0;
-
-  StaticJsonDocument<256> doc;
-
-  doc["ts"] = ts;
-  doc["chrono"] = chrono;
-  doc["gz"] = gz;
-  doc["etat"] = etat;
-
-  JsonObject pwm = doc.createNestedObject("pwm");
-  pwm["l"] = pwmL;
-  pwm["r"] = pwmR;
-
-  JsonArray captArr = doc.createNestedArray("capt");
-  for (int i = 0; i < NB_IR; i++)
-  {
-    captArr.add(capt[i]);
-  }
-
-  serializeJson(doc, Serial);
-  Serial.println();
 }
 
 float readDistance(unsigned long t)
 {
   static unsigned long previousRead = 0;
-  unsigned long rate = 100;
-  static float lastResult = 0;
+  const unsigned long rate = 100;
+  static float lastResult = 400;
 
   if (t - previousRead >= rate)
   {
     previousRead = t;
 
-    float distance = ultrasonicSensor.distanceCm();
+    float d = ultrasonicSensor.distanceCm();
 
-    if (distance >= 0 && distance <= 400)
+    if (d >= 0 && d <= 400)
     {
-      lastResult = distance;
+      lastResult = d;
     }
   }
 
   return lastResult;
-}
-
-void goTo(float d)
-{
-  float degree = (d * 360) / CIRC_WHEEL;
-  
-  encoder_1.moveTo(-degree);
-  encoder_2.moveTo(degree);
 }
 
 void startChrono()
@@ -1320,15 +581,1083 @@ void stopChrono()
   }
 }
 
-bool junctionDetected()
+void ledLoopTask()
 {
-  for (int i = 0; i < NB_IR; i++)
+  static float j;
+  static float f;
+  static float k;
+
+  for (uint8_t t = 0; t < LEDNUM; t++ )
   {
-    if (!capteurs[i].sur_ligne)
+    uint8_t red = 8 * (1 + sin(t / 2.0 + j / 4.0) );
+    uint8_t green = 8 * (1 + sin(t / 1.0 + f / 9.0 + 2.1) );
+    uint8_t blue = 8 * (1 + sin(t / 3.0 + k / 14.0 + 4.2) );
+    led.setColorAt( t, red, green, blue );
+  }
+  led.show();
+
+  j += random(1, 6) / 6.0;
+  f += random(1, 6) / 6.0;
+  k += random(1, 6) / 6.0;
+}
+
+void setRingColor(uint8_t red, uint8_t green, uint8_t blue)
+{
+  for (uint8_t t = 0; t < LEDNUM; t++)
+  {
+    led.setColorAt(t, red, green, blue);
+  }
+
+  led.show();
+}
+
+void offRingLEDs()
+{
+  setRingColor(0, 0, 0);
+}
+
+// k-ième LED (1 à 12) du secteur devant (front = true) ou derrière
+int sectorLed(bool front, int k)
+{
+  int first = front ? LED_AVANT_PREMIERE : ((LED_AVANT_PREMIERE - 1 + (LEDNUM / 2)) % LEDNUM) + 1;
+
+  return ((first - 1 + k) % LEDNUM) + 1;
+}
+
+void refreshLeds()
+{
+  for (int i = 0; i < LEDNUM / 2; i++)
+  {
+    int p = sectorLed(AVANCEMENT_DEVANT, i);
+    int c = sectorLed(!AVANCEMENT_DEVANT, i);
+
+    if (i < (int)currentCheckpoint)
+      led.setColor(p, 50, 0, 50);
+    else
+      led.setColor(p, 0, 0, 0);
+
+    if (parcelDropped)
+      led.setColor(c, 0, 255, 0);
+    else if (parcelCollected)
+      led.setColor(c, 255, 100, 0);
+    else
+      led.setColor(c, 0, 0, 0);
+  }
+
+  if (overlayActive)
+  {
+    led.setColor(2, 255, 0, 0);
+    led.setColor(9, 255, 0, 0);
+  }
+
+  led.show();
+}
+
+void ledOverlayTask(unsigned long t)
+{
+  if (overlayActive && t >= overlayUntil)
+  {
+    overlayActive = false;
+    refreshLeds();
+  }
+}
+
+void sendTelemetry(bool periodic, int etat, int cp)
+{
+  StaticJsonDocument<256> doc;
+
+  doc["ts"] = millis();
+  doc["chrono"] = elapsedTime;
+
+  if (periodic)
+  {
+    doc["gz"] = gyro.getAngleZ();
+
+    JsonObject pwm = doc.createNestedObject("pwm");
+    pwm["l"] = -encoder_1.getCurPwm();
+    pwm["r"] = encoder_2.getCurPwm();
+
+    JsonArray capt = doc.createNestedArray("capt");
+    for (int i = 0; i < NB_IR; i++)
     {
-      return false;
+      capt.add(capteurs[i].valeurNormalisee);
     }
   }
 
-  return true;
+  if (etat >= 0) doc["etat"] = etat;
+  if (cp > 0)    doc["cp"] = cp;
+
+  serializeJson(doc, Serial);
+  Serial.println();
+}
+
+void telemetryTask(unsigned long ct)
+{
+  static unsigned long lastTime = 0;
+  static int lastEtat = -1;
+  const unsigned long rate = 1000;
+
+ 
+  if ((int)currentState != lastEtat || stateEntryForced)
+  {
+    lastEtat = (int)currentState;
+    stateEntryForced = false;
+    sendTelemetry(false, lastEtat, -1);
+  }
+
+  if (ct - lastTime < rate) return;
+  lastTime = ct;
+
+  sendTelemetry(true, -1, -1);
+}
+
+void completeCheckpoint(Checkpoint cp)
+{
+  if ((int)cp <= (int)currentCheckpoint) return;
+
+  currentCheckpoint = cp;
+
+  if (cp == A)
+  {
+    overlayActive = true;
+    overlayUntil = millis() + DUREE_LED_CHECKPOINT_A;
+  }
+
+  refreshLeds();
+  sendTelemetry(false, -1, (int)cp);
+}
+
+void resetMission()
+{
+  chronoStarted = false;
+  chronoStopped = false;
+  startTime = 0;
+  elapsedTime = 0;
+
+  currentCheckpoint = UNDEFINED;
+  parcelCollected = false;
+  parcelDropped = false;
+  tCount = 0;
+  manualMoved = false;
+  overlayActive = false;
+
+  currentSearchState = ATTEINDRE_LIGNE;
+  turnAngle = ANGLE_GAUCHE;
+  nextStateAfterTurn = SUIVI_LIGNE;
+
+  resetLinePID();
+  stateGeneration++;
+  refreshLeds();
+}
+
+// Vrai si l'état doit (re)faire son entrée, y compris après une commande
+// externe (GO, C, STOP, MAN) qui l'a interrompu en cours de route.
+bool stateNeedsEntry(bool &firstTime, uint8_t &seenGeneration)
+{
+  if (seenGeneration != stateGeneration)
+  {
+    seenGeneration = stateGeneration;
+    firstTime = true;
+  }
+
+  return firstTime;
+}
+
+void changeStateFromCommand(State s)
+{
+  stopEngine();
+  analogWrite(BUZZER_PIN, 0);
+
+  stateGeneration++;
+  stateEntryForced = true;
+  currentState = s;
+}
+
+void enterManualMode()
+{
+  manualModeFlag = true;
+  automaticModeFlag = false;
+
+  currentMode = MAN;
+  currentAction = ARRET;
+
+  changeStateFromCommand(MANUEL);
+}
+
+void waitingState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+    stopEngine();
+    firstTime = false;
+    return;
+  }
+}
+
+void calibrationState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+  static unsigned long deadline = 0;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+    resetCalibration();
+    spin(pivotingSpeed, 0, true);
+    deadline = t + DELAI_MAX_CALIBRATION;
+    firstTime = false;
+    return;
+  }
+
+  updateCalibrationRange();
+
+  bool transition = spin(pivotingSpeed, circleAngle, false) || t >= deadline;
+
+  if (transition)
+  {
+    stopEngine();
+    is_calibrated = true;
+
+    firstTime = true;
+    currentState = ATTENTE;
+  }
+}
+
+void startupState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+  static unsigned long phaseStart = 0;
+  static unsigned long lastAnim = 0;
+  static uint8_t step = 0;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+    phaseStart = t;
+    lastAnim = 0;
+    step = 0;
+    offRingLEDs();
+    firstTime = false;
+    return;
+  }
+
+  unsigned long el = t - phaseStart;
+
+  if (el < 3000)
+  {
+    if (t - lastAnim >= 30)
+    {
+      lastAnim = t;
+      ledLoopTask();
+    }
+  }
+  else if (el < 4000)
+  {
+    if (step < 1)
+    {
+      step = 1;
+      setRingColor(255, 0, 0);
+      Serial.println("3");
+    }
+  }
+  else if (el < 5000)
+  {
+    if (step < 2)
+    {
+      step = 2;
+      setRingColor(255, 255, 0);
+      Serial.println("2");
+    }
+  }
+  else if (el < 6000)
+  {
+    if (step < 3)
+    {
+      step = 3;
+      setRingColor(0, 255, 0);
+      Serial.println("1");
+    }
+  }
+
+  bool transition = el >= 6000;
+
+  if (transition)
+  {
+    refreshLeds();            
+    startChrono();           
+    Serial.println("GO! Boy");
+
+    firstTime = true;
+    currentSearchState = ATTEINDRE_LIGNE;
+    currentState = RECHERCHE_LIGNE;
+  }
+}
+
+void searchState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+  static unsigned long deadline = 0;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+    currentSearchState = ATTEINDRE_LIGNE;
+    goStraight(speed, true);
+    firstTime = false;
+    return;
+  }
+
+  switch (currentSearchState)
+  {
+    case ATTEINDRE_LIGNE:
+      goStraight(speed, false);
+
+      if (lineFound())
+      {
+        advanceBy(AVANCE_AXE_CM);
+        deadline = t + DELAI_MAX_DEPLACEMENT;
+        currentSearchState = PREPARER_ROTATION;
+      }
+      break;
+
+    case PREPARER_ROTATION:
+      if (advanceDone() || t >= deadline)
+      {
+        stopEngine();
+
+        turnAngle = ANGLE_GAUCHE;
+        nextStateAfterTurn = SUIVI_LIGNE;
+
+        firstTime = true;
+        currentSearchState = ATTEINDRE_LIGNE;
+        currentState = VIRAGE;
+      }
+      break;
+  }
+}
+
+int getAdaptiveLineSpeed()
+{
+  if (distance <= DIST_BOITE_VUE && distance > DIST_COLIS)
+  {
+    return min(speed, attentiveSpeed);
+  }
+
+  return speed;
+}
+
+void lineFollowingState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+    resetLinePID();
+    firstTime = false;
+    return;
+  }
+
+  lineFollowingTask(getAdaptiveLineSpeed());
+
+  bool transition = distance <= DIST_BOITE_VUE;
+
+  if (transition)
+  {
+    firstTime = true;
+    currentState = ATTENTIF;
+  }
+}
+
+void turningState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+  static unsigned long deadline = 0;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+    spin(pivotingSpeed, 0, true);
+    deadline = t + DELAI_MAX_PIVOT;
+    firstTime = false;
+    return;
+  }
+
+  bool transition = spin(pivotingSpeed, turnAngle, false) || t >= deadline;
+
+  if (transition)
+  {
+    stopEngine();
+
+    firstTime = true;
+    currentState = nextStateAfterTurn;
+  }
+}
+
+
+void attentiveState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+  static bool lineLost = false;
+  static unsigned long lostSince = 0;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+    lineLost = false;
+
+    if (!parcelCollected)
+    {
+      completeCheckpoint(A);
+    }
+
+    firstTime = false;
+    return;
+  }
+
+  lineFollowingTask(getAdaptiveLineSpeed());
+
+  if (!parcelCollected)
+  {
+    bool lost = lostLine();
+
+    if (lost && !lineLost)
+    {
+      lineLost = true;
+      lostSince = t;
+    }
+    else if (!lost)
+    {
+      lineLost = false;
+    }
+
+    bool transition = distance <= DIST_COLIS
+                   || (lineLost && (t - lostSince >= DELAI_LIGNE_PERDUE));
+
+    if (transition)
+    {
+      stopEngine();
+
+      firstTime = true;
+      currentState = APPROCHE_COLIS;
+    }
+
+    return;
+  }
+
+  bool transition = junctionDetected();
+
+  if (transition)
+  {
+    stopEngine();
+
+    Checkpoint cp = (Checkpoint)min((int)C + tCount, (int)D);
+    tCount++;
+    completeCheckpoint(cp);
+
+    firstTime = true;
+    currentState = VERIFICATION;
+  }
+}
+
+void approachParcelState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+  static unsigned long deadline = 0;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+    goStraight(approachSpeed, true);
+    deadline = t + 8000;
+    firstTime = false;
+    return;
+  }
+
+  goStraight(approachSpeed, false);
+
+  bool transition = distance <= DIST_COLIS || t >= deadline;
+
+  if (transition)
+  {
+    stopEngine();
+
+    parcelCollected = true;    
+    refreshLeds();
+    completeCheckpoint(B);
+
+    firstTime = true;
+    currentState = DEMI_TOUR;
+  }
+}
+
+void uTurnState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+  static uint8_t step = 0;
+  static unsigned long deadline = 0;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+    step = 0;
+    spin(pivotingSpeed, 0, true);
+    deadline = t + DELAI_MAX_PIVOT;
+    firstTime = false;
+    return;
+  }
+
+  if (step == 0)
+  {
+    if (spin(pivotingSpeed, semiCircleAngle, false) || t >= deadline)
+    {
+      stopEngine();
+      goStraight(speed, true);
+      step = 1;
+    }
+  }
+  else
+  {
+    goStraight(speed, false);
+
+    bool transition = lineFound();
+
+    if (transition)
+    {
+      firstTime = true;
+      currentState = SUIVI_LIGNE;
+    }
+  }
+}
+
+
+void verificationState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+  static uint8_t step = 0;
+  static unsigned long deadline = 0;
+
+  const int lookAngle = REGARDE_DROITE_PREMIER ? ANGLE_DROITE : ANGLE_GAUCHE;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+    advanceBy(AVANCE_AXE_CM);
+    deadline = t + DELAI_MAX_DEPLACEMENT;
+    step = 0;
+    firstTime = false;
+    return;
+  }
+
+  switch (step)
+  {
+    case 0:  
+      if (advanceDone() || t >= deadline)
+      {
+        stopEngine();
+        spin(pivotingSpeed, 0, true);
+        deadline = t + DELAI_MAX_PIVOT;
+        step = 1;
+      }
+      break;
+
+    case 1:  
+      if (spin(pivotingSpeed, lookAngle, false) || t >= deadline)
+      {
+        stopEngine();
+        deadline = t + DELAI_STABILISATION;
+        step = 2;
+      }
+      break;
+
+    case 2:   
+      if (t >= deadline)
+      {
+        if (distance > DIST_COTE_BLOQUE)
+        {
+          firstTime = true;
+          currentState = SUIVI_LIGNE;
+        }
+        else
+        {
+          spin(pivotingSpeed, 0, true);
+          deadline = t + DELAI_MAX_PIVOT;
+          step = 3;
+        }
+      }
+      break;
+
+    case 3:   
+      if (spin(pivotingSpeed, -2 * lookAngle, false) || t >= deadline)
+      {
+        stopEngine();
+        deadline = t + DELAI_STABILISATION;
+        step = 4;
+      }
+      break;
+
+    case 4:  
+      if (t >= deadline)
+      {
+        if (distance > DIST_COTE_BLOQUE)
+        {
+          firstTime = true;
+          currentState = SUIVI_LIGNE;
+        }
+        else
+        {
+          spin(pivotingSpeed, 0, true);
+          deadline = t + DELAI_MAX_PIVOT;
+          step = 5;
+        }
+      }
+      break;
+
+    case 5:   
+      if (spin(pivotingSpeed, lookAngle, false) || t >= deadline)
+      {
+        stopEngine();
+
+        firstTime = true;
+        currentState = STATIONNEMENT;
+      }
+      break;
+  }
+}
+
+void parkingState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+  static unsigned long deadline = 0;
+  static unsigned long armedAt = 0;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+    advanceBy(AVANCE_STATIONNEMENT);
+    deadline = t + DELAI_MAX_DEPLACEMENT;
+    armedAt = t + DELAI_STABILISATION;    
+    firstTime = false;
+    return;
+  }
+
+  bool transition = advanceDone()
+                 || t >= deadline
+                 || (t >= armedAt && distance <= DIST_STATIONNEMENT);
+
+  if (transition)
+  {
+    stopEngine();
+
+    parcelDropped = true;        
+    refreshLeds();
+    completeCheckpoint(E);
+
+    firstTime = true;
+    enterManualMode();
+  }
+}
+
+void manuelDrivingState(unsigned long t)
+{
+}
+
+void terminatedState(unsigned long t)
+{
+  static bool firstTime = true;
+  static uint8_t gen = 0;
+  static unsigned long animStart = 0;
+  static unsigned long lastAnim = 0;
+  static bool animDone = false;
+
+  if (stateNeedsEntry(firstTime, gen))
+  {
+  
+    stopEngine();
+    animStart = t;
+    lastAnim = 0;
+    animDone = false;
+    firstTime = false;
+    return;
+  }
+
+  if (animDone) return;
+
+  if (t - animStart < DUREE_ARC_EN_CIEL_FIN)
+  {
+    if (t - lastAnim >= 30)
+    {
+      lastAnim = t;
+      ledLoopTask();
+    }
+  }
+  else
+  {
+    animDone = true;
+    refreshLeds();
+  }
+}
+
+void stateManager(unsigned long ct)
+{
+  switch (currentState)
+  {
+    case ATTENTE:         waitingState(ct); break;
+    case CALIBRATION:     calibrationState(ct); break;
+    case DEMARRAGE:       startupState(ct); break;
+    case RECHERCHE_LIGNE: searchState(ct); break;
+    case SUIVI_LIGNE:     lineFollowingState(ct); break;
+    case VIRAGE:          turningState(ct); break;
+    case APPROCHE_COLIS:  approachParcelState(ct); break;
+    case DEMI_TOUR:       uTurnState(ct); break;
+    case ATTENTIF:        attentiveState(ct); break;
+    case VERIFICATION:    verificationState(ct); break;
+    case STATIONNEMENT:   parkingState(ct); break;
+    case MANUEL:          manuelDrivingState(ct); break;
+    case TERMINE:         terminatedState(ct); break;
+  }
+}
+
+void handsOnActions(unsigned long ct)
+{
+  if (currentAction != ARRET && currentAction != KLAXONNER)
+  {
+    manualMoved = true;
+  }
+
+  switch (currentAction) {
+    case AVANCER:
+      if (actionStarted) {
+        forward(speed, 1);
+        actionStarted = false;
+      }
+      else {
+        forward(speed, 0);
+      }
+    break;
+
+    case TOURNER_GAUCHE:
+      turnLeft(80);
+    break;
+
+    case RECULER:
+      if (actionStarted) {
+        backward(speed, 1);
+        actionStarted = false;
+      }
+      else {
+        backward(speed, 0);
+      }
+    break;
+
+    case TOURNER_DROITE:
+      turnRight(80);
+    break;
+
+    case KLAXONNER:
+      analogWrite(BUZZER_PIN, 127);
+    break;
+
+    case ARRET:
+      stopEngine();
+      analogWrite(BUZZER_PIN, 0);
+    break;
+  }
+}
+
+void manualCheckpointTask()
+{
+  if (!chronoStarted || chronoStopped) return;
+  if (!manualMoved) return;
+  if ((int)currentCheckpoint >= (int)F) return;
+
+  if (distance <= DIST_ARRIVEE_MANUELLE)
+  {
+    completeCheckpoint(F);
+  }
+}
+
+void ModeManagement(unsigned long ct)
+{
+  switch (currentMode) {
+    case MAN:
+      handsOnActions(ct);
+      manualCheckpointTask();
+    break;
+
+    case AUTO:
+      stateManager(ct);
+    break;
+  }
+}
+
+int countCommas(String& data)
+{
+  int count = 0;
+
+  for (int i = 0; i < data.length(); i++)
+  {
+    if (data[i] == ',')
+    {
+      count++;
+    }
+  }
+  return count;
+}
+
+void manageSimpleOrder(const String& cmd)
+{
+  if (cmd == "STOP")
+  {
+    stopChrono();
+
+    Serial.println("J'ai exécuté STOP");
+
+    manualModeFlag = false;
+    automaticModeFlag = true;
+
+    currentMode = AUTO;
+    currentAction = ARRET;
+    changeStateFromCommand(TERMINE);
+  }
+  else if (cmd == "C")
+  {
+    Serial.println("J'ai exécuté C");
+
+    manualModeFlag = false;
+    automaticModeFlag = true;
+
+    currentAction = ARRET;
+    currentMode = AUTO;
+    changeStateFromCommand(CALIBRATION);
+  }
+  else if (cmd == "GO")
+  {
+    Serial.println("J'ai exécuté GO");
+
+    if (!is_calibrated)
+    {
+      return;
+    }
+
+    resetMission();
+
+    manualModeFlag = false;
+    automaticModeFlag = true;
+
+    currentAction = ARRET;
+    currentMode = AUTO;
+    changeStateFromCommand(DEMARRAGE);
+  }
+  else if (cmd == "MAN")
+  {
+    Serial.println("J'ai exécuté MAN");
+
+    manualModeFlag = true;
+    automaticModeFlag = false;
+
+    currentMode = MAN;
+    currentAction = ARRET;
+    changeStateFromCommand(MANUEL);
+  }
+  else if (cmd == "W")
+  {
+    Serial.println("J'ai exécuté W");
+
+    if (manualModeFlag) {
+      actionStarted = true;
+      currentAction = AVANCER;
+    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
+  }
+  else if (cmd == "A")
+  {
+    Serial.println("J'ai exécuté A");
+
+    if (manualModeFlag) {
+      currentAction = TOURNER_GAUCHE;
+    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
+  }
+  else if (cmd == "S")
+  {
+    Serial.println("J'ai exécuté S");
+
+    if (manualModeFlag) {
+      actionStarted = true;
+      currentAction = RECULER;
+    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
+  }
+  else if (cmd == "D")
+  {
+    Serial.println("J'ai exécuté D");
+
+    if (manualModeFlag) {
+      currentAction = TOURNER_DROITE;
+    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
+  }
+  else if (cmd == "T")
+  {
+    Serial.println("J'ai exécuté T");
+
+    if (manualModeFlag) {
+      currentAction = ARRET;
+    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
+  }
+  else if (cmd == "E")
+  {
+    Serial.println("J'ai exécuté E");
+
+    if (manualModeFlag) {
+      currentAction = KLAXONNER;
+    } else {Serial.println("Vous n'êtes pas en mode manuel!");}
+  }
+}
+
+void parseData(String& receivedData)
+{
+  bool isFromBLE = false;
+
+  if (receivedData.length() >= 2)
+  {
+    if ((uint8_t)receivedData[0] == 0xFF && (uint8_t)receivedData[1] == 0x55)
+    {
+      receivedData.remove(0, 2);
+      isFromBLE = true;
+    }
+    else if (receivedData.startsWith("!!"))
+    {
+      receivedData.remove(0, 2);
+    }
+
+  }
+
+  if (debugMode)
+  {
+    Serial.print(F("Reçu du "));
+    Serial.print(isFromBLE ? F("BLE") : F("Moniteur Série"));
+    Serial.print(" : ");
+    Serial.println(receivedData);
+  }
+
+  int index = receivedData.indexOf(',');
+  int nbCommas = countCommas(receivedData);
+
+  if (index == -1)
+  {
+    manageSimpleOrder(receivedData);
+  }
+  else if (receivedData.startsWith("p,") && nbCommas == 1)
+  {
+    // Puissance
+    // p,X commence par p, Puissance
+    int value = receivedData.substring(index + 1).toInt();
+
+    if (value >= 50 && value <= 255)
+    {
+      speed = value;
+    }
+    else
+    {Serial.println("Vitesse de croisière entre 50 et 255");}
+  }
+  else if (receivedData.startsWith("l,"))
+  {
+    // Lumière
+
+    if (nbCommas == 3)
+    {
+      //RGB Global
+      // l,255,0,0     l, + 3virgules
+      String data = receivedData.substring(index + 1);
+
+      int firstComma = data.indexOf(',');
+      int secondComma = data.indexOf(',', firstComma + 1);
+
+      uint8_t r = data.substring(0, firstComma).toInt();
+      uint8_t g = data.substring(firstComma + 1, secondComma).toInt();
+      uint8_t b = data.substring(secondComma + 1).toInt();
+
+      offRingLEDs();
+      setRingColor(r, g, b);
+
+    }
+    else if (nbCommas == 4)
+    {
+      //RGB individuel
+      // l,i,255,0,0   l, + 4virgules RGB plus precis
+      // i de 1 à LEDNUM
+
+      String data = receivedData.substring(index + 1);
+
+      int firstComma = data.indexOf(',');
+      int secondComma = data.indexOf(',', firstComma + 1);
+      int thirdComma = data.indexOf(',', secondComma + 1);
+
+      uint8_t i = data.substring(0, firstComma).toInt();
+      uint8_t r = data.substring(firstComma + 1, secondComma).toInt();
+      uint8_t g = data.substring(secondComma + 1, thirdComma).toInt();
+      uint8_t b = data.substring(thirdComma + 1).toInt();
+
+      if (i >= 1 && i <= LEDNUM)
+      {
+        offRingLEDs();
+        led.setColor(i, r, g, b); 
+        led.show();
+      }
+    }
+  }
+}
+
+void consumeOrder()
+{
+  if (cmdReceived)
+  {
+    command.trim();
+    parseData(command);
+
+    command = "";
+    cmdReceived = false;
+  }
+}
+
+void serialEvent()
+{
+  if (Serial.available())
+  {
+    char inChar = (char)Serial.read();
+    command += inChar;
+
+    if (inChar == '\n') {cmdReceived = true;}
+  }
+}
+
+
+void setup() {
+  attachInterrupt(encoder_1.getIntNum(), isr_process_encoder_1, RISING);
+  attachInterrupt(encoder_2.getIntNum(), isr_process_encoder_2, RISING);
+
+  configureEncoders();
+
+  ss.begin();
+  gyro.begin();
+  led.setpin(LEDPIN);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  Serial.begin(BAUDS);
+
+  offRingLEDs();
+}
+
+void loop() {
+  encodersTask();
+  gyroTask();
+  currentTime = millis();
+  updateChrono();
+  distance = readDistance(currentTime);
+  sensorsTask();
+  consumeOrder();
+  ledOverlayTask(currentTime);
+  ModeManagement(currentTime);
+  telemetryTask(currentTime);
 }
