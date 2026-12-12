@@ -750,19 +750,6 @@ void resetMission()
   refreshLeds();
 }
 
-// Vrai si l'état doit (re)faire son entrée, y compris après une commande
-// externe (GO, C, STOP, MAN) qui l'a interrompu en cours de route.
-bool stateNeedsEntry(bool &firstTime, uint8_t &seenGeneration)
-{
-  if (seenGeneration != stateGeneration)
-  {
-    seenGeneration = stateGeneration;
-    firstTime = true;
-  }
-
-  return firstTime;
-}
-
 void changeStateFromCommand(State s)
 {
   stopEngine();
@@ -789,7 +776,7 @@ void waitingState(unsigned long t)
   static bool firstTime = true;
   static uint8_t gen = 0;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
     stopEngine();
     firstTime = false;
@@ -803,7 +790,7 @@ void calibrationState(unsigned long t)
   static uint8_t gen = 0;
   static unsigned long deadline = 0;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
     resetCalibration();
     spin(pivotingSpeed, 0, true);
@@ -834,7 +821,7 @@ void startupState(unsigned long t)
   static unsigned long lastAnim = 0;
   static uint8_t step = 0;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
     phaseStart = t;
     lastAnim = 0;
@@ -902,7 +889,7 @@ void searchState(unsigned long t)
   static uint8_t gen = 0;
   static unsigned long deadline = 0;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
     currentSearchState = ATTEINDRE_LIGNE;
     goStraight(speed, true);
@@ -954,7 +941,7 @@ void lineFollowingState(unsigned long t)
   static bool firstTime = true;
   static uint8_t gen = 0;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
     resetLinePID();
     firstTime = false;
@@ -978,7 +965,7 @@ void turningState(unsigned long t)
   static uint8_t gen = 0;
   static unsigned long deadline = 0;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
     spin(pivotingSpeed, 0, true);
     deadline = t + DELAI_MAX_PIVOT;
@@ -1005,7 +992,7 @@ void attentiveState(unsigned long t)
   static bool lineLost = false;
   static unsigned long lostSince = 0;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
     lineLost = false;
 
@@ -1069,7 +1056,7 @@ void approachParcelState(unsigned long t)
   static uint8_t gen = 0;
   static unsigned long deadline = 0;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
     goStraight(approachSpeed, true);
     deadline = t + 8000;
@@ -1101,7 +1088,7 @@ void uTurnState(unsigned long t)
   static uint8_t step = 0;
   static unsigned long deadline = 0;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
     step = 0;
     spin(pivotingSpeed, 0, true);
@@ -1143,7 +1130,7 @@ void verificationState(unsigned long t)
 
   const int lookAngle = REGARDE_DROITE_PREMIER ? ANGLE_DROITE : ANGLE_GAUCHE;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
     advanceBy(AVANCE_AXE_CM);
     deadline = t + DELAI_MAX_DEPLACEMENT;
@@ -1235,7 +1222,7 @@ void parkingState(unsigned long t)
   static unsigned long deadline = 0;
   static unsigned long armedAt = 0;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
     advanceBy(AVANCE_STATIONNEMENT);
     deadline = t + DELAI_MAX_DEPLACEMENT;
@@ -1273,7 +1260,7 @@ void terminatedState(unsigned long t)
   static unsigned long lastAnim = 0;
   static bool animDone = false;
 
-  if (stateNeedsEntry(firstTime, gen))
+  if (firstTime)
   {
   
     stopEngine();
